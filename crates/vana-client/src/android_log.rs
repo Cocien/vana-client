@@ -25,6 +25,11 @@ fn priority(level: Level) -> LogPriority {
 
 impl Log for Tee {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        // naga and wgpu log every shader at Debug, many thousand lines a second while pipelines build.
+        let t = metadata.target();
+        if (t.starts_with("naga") || t.starts_with("wgpu")) && metadata.level() > Level::Warn {
+            return false;
+        }
         metadata.level() <= log::max_level()
     }
 
@@ -71,6 +76,13 @@ fn open_log(client: bool) -> anyhow::Result<Option<Mutex<std::fs::File>>> {
 pub fn init(client: bool) -> anyhow::Result<()> {
     log::set_boxed_logger(Box::new(Tee { file: open_log(client)? }))
         .map_err(|_| anyhow::anyhow!("logger already set"))?;
-    log::set_max_level(LevelFilter::Debug);
+    // Info, not Debug: Debug was about 110 lines a second in play (a line per frame), each one paid for by logd, which
+    // kept a handheld warm. FFXI_LOG=debug or FFXI_LOG=trace turns it back on for diagnosis.
+    let level = match std::env::var("FFXI_LOG").ok().as_deref() {
+        Some("debug") => LevelFilter::Debug,
+        Some("trace") => LevelFilter::Trace,
+        _ => LevelFilter::Info,
+    };
+    log::set_max_level(level);
     Ok(())
 }

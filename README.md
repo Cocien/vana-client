@@ -165,7 +165,7 @@ is created on first save, and most options can be changed from the in-game Confi
 | `profile_port`, `irc_port` | `51220`, `51240` | The server's Friend List ports |
 | `game_dir` | `game` in the data folder | Folder that holds `FINAL FANTASY XI` |
 | `client_version` | `30261006_0` | Version sent to the lobby; must be at least the server's `CLIENT_VER` |
-| `frame_limit` | `300` | Frame limit in fps, `0` for unlimited |
+| `frame_limit` | `300` (`60` on Android) | Frame limit in fps, `0` for unlimited |
 | `gpu` | empty | Graphics adapter by name; empty picks the high-performance one (the `WGPU_BACKEND` environment variable, e.g. `vulkan` or `gl`, picks the graphics API) |
 | `audio_device` | empty | Output device; empty uses the system default |
 | `gamepad`, `gamepad_padsin` ... | | See [Gamepad](#gamepad) |

@@ -510,6 +510,10 @@ pub struct Config {
     /// The monitor full screen and borderless go on, by its name (empty = the first). Not retail: Wayland can't
     /// tell which monitor is the main one.
     pub monitor: String,
+    /// Android: the one-time frame-limit change (300 -> 60) has run, so a limit picked after it stays.
+    /// Off for configs saved before this field existed; on for a new one.
+    #[serde(default)]
+    pub android_fps_migrated: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -802,7 +806,9 @@ impl Default for Config {
             irc_port: 51240,
             client_version: "30261006_0".into(),
             audio_device: String::new(),
-            frame_limit: 300,
+            // 300 is above every handheld panel: the surface picks Mailbox/Immediate and renders up to 300 fps, which
+            // ran an AYN Thor about 10 C hotter. Android starts at the panel's 60.
+            frame_limit: if cfg!(target_os = "android") { 60 } else { 300 },
             anisotropy: 16,
             antialias: 0,
             grading: 0,
@@ -870,6 +876,7 @@ impl Default for Config {
             tool: Default::default(),
             retail_aspect: false,
             monitor: String::new(),
+            android_fps_migrated: true,
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,
@@ -910,6 +917,14 @@ impl Config {
         }
         c.modern_modes.split_timers();
         c.follow_applied_version();
+        // A config saved with the old 300 default renders uncapped on a 60 Hz handheld. Once, so a later choice stays.
+        if cfg!(target_os = "android") && !c.android_fps_migrated {
+            if c.frame_limit == 300 {
+                log::info!("frame limit 300 -> 60 (Android)");
+                c.frame_limit = 60;
+            }
+            c.android_fps_migrated = true;
+        }
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
