@@ -878,6 +878,139 @@ impl Default for Config {
     }
 }
 
+/// Command history and favourite lists. The text is something the player typed, including /tell targets.
+const HISTORY_KEYS: &[&str] = &["modern_recent", "modern_favourites"];
+/// Maps whose keys are character names. The keys are blanked; the values stay.
+const NAMED_MAPS: &[&str] = &["modern_places", "window_opacity", "modern_folded"];
+
+/// Drops secrets and command history, blanks character-name keys (a mod's `on` map included),
+/// then redacts secrets inside object keys and string values. Numbers are left alone, so a pol
+/// id of "1234" cannot rewrite `minimap_span`.
+fn redact_value(v: &mut serde_json::Value, secrets: &[String]) {
+    match v {
+        serde_json::Value::Object(map) => {
+            let old = std::mem::take(map);
+            // A mod entry is `name` + `enabled`, and `on` is keyed by "<World>-<Name>" or "<World>-<Name>/WHM".
+            let mod_switch = old.contains_key("name") && old.contains_key("enabled");
+            for (k, mut child) in old {
+                if secret_key(&k) || k == "rest_models" || HISTORY_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                if NAMED_MAPS.contains(&k.as_str()) || (mod_switch && k == "on") {
+                    blank_keys(&mut child);
+                }
+                if k == "game"
+                    && let Some(chars) = child.get_mut("characters")
+                {
+                    blank_keys(chars);
+                }
+                redact_value(&mut child, secrets);
+                put_key(map, redact_secrets(&k, secrets), child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                redact_value(child, secrets);
+            }
+        }
+        serde_json::Value::String(s) => *s = redact_secrets(s, secrets),
+        _ => {}
+    }
+}
+
+/// Inserts `val` under `key`, or under `key#2`, `key#3`... when two keys redact to the same text.
+fn put_key(map: &mut serde_json::Map<String, serde_json::Value>, key: String, val: serde_json::Value) {
+    if !map.contains_key(&key) {
+        map.insert(key, val);
+        return;
+    }
+    let mut n = 2u32;
+    loop {
+        let next = format!("{key}#{n}");
+        if !map.contains_key(&next) {
+            map.insert(next, val);
+            return;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+/// Renames an object's keys to c1, c2... in order, keeping the values.
+fn blank_keys(v: &mut serde_json::Value) {
+    let serde_json::Value::Object(map) = v else { return };
+    let old = std::mem::take(map);
+    for (i, (_, val)) in old.into_iter().enumerate() {
+        map.insert(format!("c{}", i + 1), val);
+    }
+}
+
+fn secret_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    k.contains("password")
+        || k.contains("token")
+        || k.contains("secret")
+        || k == "username"
+        || k == "server"
+        || k == "pol_id"
+        || k == "logins"
+}
+
+/// Replaces known secrets and IPv4 addresses. Short secrets are left alone so they cannot eat ordinary words.
+#[allow(dead_code)] // No caller yet: for a config export or a bug report's log.
+pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    let mut secrets: Vec<&str> = secrets.iter().map(String::as_str).filter(|s| s.len() >= 3).collect();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    for s in secrets {
+        if out.contains(s) {
+            out = out.replace(s, "[redacted]");
+        }
+    }
+    redact_ipv4(&out)
+}
+
+fn redact_ipv4(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let start = i;
+            let mut groups = 0;
+            let mut ok = true;
+            while groups < 4 && i < b.len() && b[i].is_ascii_digit() {
+                let g = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i - g == 0 || i - g > 3 || text[g..i].parse::<u32>().unwrap_or(256) > 255 {
+                    ok = false;
+                    break;
+                }
+                groups += 1;
+                if groups < 4 {
+                    if i < b.len() && b[i] == b'.' {
+                        i += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && groups == 4 {
+                out.push_str("[redacted]");
+                continue;
+            }
+            i = start;
+        }
+        let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 impl Config {
     /// The cursor's on-screen scale for a window `height` pixels high.
     pub fn cursor_scale(&self, height: u32) -> f32 {
@@ -1122,6 +1255,38 @@ impl Config {
         f32::from_bits(self.tool("0028")).clamp(-1.0, 1.0)
     }
 
+    /// config.json to share, with passwords, tokens, logins, usernames and server addresses removed, command history
+    /// dropped and character names blanked.
+    #[allow(dead_code)] // No caller yet: for a config export or a bug report.
+    pub fn redacted_json(&self) -> String {
+        let mut v = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        redact_value(&mut v, &self.secret_strings());
+        let mut text = serde_json::to_string_pretty(&v).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+
+    /// The server, account, member ID and sealed password and token of this login and each saved one, for
+    /// `redact_secrets`. Values under 3 characters are left out.
+    pub(crate) fn secret_strings(&self) -> Vec<String> {
+        let mut out = vec![
+            self.server.clone(),
+            self.username.clone(),
+            self.pol_id.clone(),
+            self.saved_password.clone(),
+            self.trust_token.clone(),
+        ];
+        for l in &self.logins {
+            out.push(l.server.clone());
+            out.push(l.username.clone());
+            out.push(l.pol_id.clone());
+            out.push(l.saved_password.clone());
+            out.push(l.trust_token.clone());
+        }
+        out.retain(|s| s.trim().len() >= 3);
+        out
+    }
+
     /// The frame limit in effect: FFXI_FRAME_LIMIT overrides the file (test runs), 0 = unlimited.
     pub fn frame_limit(&self) -> u32 {
         std::env::var("FFXI_FRAME_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(self.frame_limit)
@@ -1159,6 +1324,91 @@ mod tests {
         c.set_tool("0034", 3);
         c.low_spec_defaults(GpuClass::LowSpec, [1280, 800], Some([720, 720]));
         assert_eq!((c.tool("0003"), c.tool("0004")), (0, 0));
+    }
+
+    #[test]
+    fn export_keeps_json_and_drops_history_and_names() {
+        let mut c = Config::default();
+        c.pol_id = "1234".into();
+        c.minimap_span = 1234.0;
+        c.modern_recent.insert("Character Name".into(), vec!["/tell Friend hi".into()]);
+        c.modern_places.insert("Character Name".into(), Default::default());
+        c.game.characters.insert("Character Name".into(), Default::default());
+        let red = c.redacted_json();
+        let v: serde_json::Value = serde_json::from_str(&red).expect("export is json");
+        assert_eq!(v["minimap_span"], serde_json::json!(1234.0));
+        assert!(v.get("modern_recent").is_none());
+        assert!(v.get("pol_id").is_none());
+        let places = v["modern_places"].as_object().unwrap();
+        assert!(!places.keys().any(|k| k.contains("Character")));
+        let chars = v["game"]["characters"].as_object().unwrap();
+        assert!(!chars.keys().any(|k| k.contains("Character")));
+        assert!(!red.contains("/tell Friend"));
+    }
+
+    /// Mod `on` keys are character names, and a username, server or IP in any object key is redacted.
+    #[test]
+    fn export_blanks_mod_switches_and_redacts_keys() {
+        let mut c = Config::default();
+        c.username = "Keeper".into();
+        c.server = "secret.example".into();
+        let mut hotbar = ModRef::new("hotbar", true);
+        hotbar.per_character = true;
+        hotbar.on.insert("Asura-Nine".into(), true);
+        hotbar.on.insert("Asura-Nine/WHM".into(), false);
+        c.mods = vec![hotbar];
+        c.unknown.insert("Keeper-notes".into(), serde_json::json!({"host": "ok"}));
+        c.unknown.insert("edge-10.9.8.7-x".into(), serde_json::json!(true));
+        let red = c.redacted_json();
+        let v: serde_json::Value = serde_json::from_str(&red).expect("export is json");
+        assert!(!red.contains("Asura-Nine"), "{red}");
+        assert!(!red.contains("Keeper"), "{red}");
+        assert!(!red.contains("10.9.8.7"), "{red}");
+        assert!(!red.contains("secret.example"), "{red}");
+        let on = v["mods"][0]["on"].as_object().unwrap();
+        assert!(on.keys().all(|k| k.starts_with('c') && !k.contains('-')));
+        assert!(on.values().any(|v| v.as_bool() == Some(true)));
+        let unknown_keys: Vec<&String> =
+            v.as_object().unwrap().keys().filter(|k| k.contains("notes") || k.contains("edge")).collect();
+        assert!(unknown_keys.iter().any(|k| k.contains("[redacted]")));
+        assert!(unknown_keys.iter().all(|k| !k.contains("Keeper") && !k.contains("10.9.8.7")));
+    }
+
+    /// Passwords, trust tokens, accounts, member IDs and servers, the current login's and the saved ones', never
+    /// reach the export, and the same values are scrubbed from free text along with IPv4 addresses.
+    #[test]
+    fn export_drops_logins_and_secrets() {
+        let mut c = Config::default();
+        c.server = "play.example.test".into();
+        c.username = "MaatName".into();
+        c.pol_id = "pol-id-value".into();
+        c.saved_password = "s3cret-pass".into();
+        c.trust_token = "trust-token-value".into();
+        c.logins = vec![SavedLogin {
+            server: "other.example.test".into(),
+            username: "OtherName".into(),
+            saved_password: "other-pass".into(),
+            ..Default::default()
+        }];
+        let red = c.redacted_json();
+        for secret in [
+            "s3cret-pass",
+            "trust-token-value",
+            "MaatName",
+            "play.example.test",
+            "pol-id-value",
+            "other.example.test",
+            "OtherName",
+            "other-pass",
+        ] {
+            assert!(!red.contains(secret), "{secret} still in the export");
+        }
+        assert!(!red.contains("\"logins\""));
+        assert!(red.contains("\"frame_limit\""));
+        let scrubbed = redact_secrets("host 10.1.2.3 pw s3cret-pass", &c.secret_strings());
+        assert!(!scrubbed.contains("10.1.2.3") && !scrubbed.contains("s3cret-pass"));
+        assert!(scrubbed.contains("[redacted]"));
+        assert_eq!(redact_secrets("v1.2.3 at 300 fps", &[]), "v1.2.3 at 300 fps");
     }
 
     /// 2026-11-16: Per Character turned off on Nine's RDM (on there, off everywhere else) left the mod off, the new
